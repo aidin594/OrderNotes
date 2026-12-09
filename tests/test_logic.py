@@ -11,7 +11,7 @@ from database import Database
 from gateway import Gateway, GatewayError, check_url
 from sms_utils import estimate_sms
 from phone import normalized_phone,valid_phone
-from reminders import reminder_due, reminder_message,process_due_reminders
+from reminders import reminder_due, reminder_message,process_due_reminders, reminder_phone_valid, reminder_summary
 
 
 class PhoneTests(unittest.TestCase):
@@ -220,3 +220,27 @@ class UpgradeAndDeleteTests(unittest.TestCase):
         with self.db.connection() as conn:
             for tab in ('sms_log','events','reminder_log'):
                 self.assertEqual(conn.execute(f'SELECT COUNT(*) FROM {tab} WHERE request_id=?',(rid,)).fetchone()[0],0)
+
+
+class ReminderDiagnosticsTests(unittest.TestCase):
+    def test_swedish_mobile_length(self):
+        self.assertTrue(reminder_phone_valid('0701234567'))
+        self.assertTrue(reminder_phone_valid('+46701234567'))
+        self.assertFalse(reminder_phone_valid('07012345678'))
+
+    def test_missing_gateway_reports_error_without_sending(self):
+        messages=[]
+        with patch('reminders.Gateway') as gateway:
+            self.assertEqual(process_due_reminders(None,{'my_phone':'0701234567'},'',messages.append),0)
+            gateway.assert_not_called()
+        self.assertIn('missing',messages[0])
+
+    def test_summary_is_read_only(self):
+        from unittest.mock import Mock
+        db=Mock()
+        db.requests.return_value=[]
+        conf={'my_phone':'0701234567','gateway_url':'http://192.168.1.10:8080','gateway_user':'demo'}
+        with patch('reminders.Gateway') as gateway:
+            self.assertIn('Due: 0',reminder_summary(db,conf,'test'))
+            gateway.assert_not_called()
+            db.reserve_reminder.assert_not_called()

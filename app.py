@@ -17,7 +17,7 @@ from tkinter import filedialog, messagebox, ttk
 from database import Database, ConcurrentUpdateError, STAGES, STAGE_LABELS, now
 from gateway import Gateway, GatewayError, check_url
 from phone import normalized_phone, valid_phone
-from reminders import process_due_reminders
+from reminders import process_due_reminders, reminder_phone_valid, reminder_summary
 from security import protect, unprotect
 from legacy_gateway import read_old_gateway_password
 from sms_utils import estimate_sms
@@ -979,7 +979,7 @@ class OrderNotesApp:
             for item in sms:
                 timeline.append((item['created_at'],
                     f"SMS {item['purpose']} · {item['status'].upper()} · SIM {item['sim']} · {item['recipient']}",
-                    item['message']))
+                    item['message']+('\n\nResult: '+item['result_detail'] if item['result_detail'] else '')))
             timeline.sort(key=lambda it:it[0],reverse=True)
             for stamp,title,body in timeline:
                 # Split very long SMS bodies into separate pages, never hidden by a scrollbar.
@@ -1347,7 +1347,7 @@ class OrderNotesApp:
         if not self._closing:
             self._after(100,self._drain_ui_events)
 
-    def _reminder_tick(self):
+    def _reminder_tick(self, reschedule=True):
         if self._closing:
             return
         if self._reminder_lock.acquire(blocking=False):
@@ -1366,7 +1366,8 @@ class OrderNotesApp:
                     self._post_ui(self._refresh_current)
             self._reminder_thread=threading.Thread(target=runner,daemon=True,name='Reminder-worker')
             self._reminder_thread.start()
-        self._after(60000,self._reminder_tick)
+        if reschedule:
+            self._after(60000,self._reminder_tick)
 
     def open_settings(self):
         self._flush()
@@ -1443,8 +1444,8 @@ class OrderNotesApp:
             data={k:v.get().strip() for k,v in vars.items()}
             if data['gateway_url']:
                 check_url(data['gateway_url'])
-            if data['my_phone'] and not valid_phone(data['my_phone'],data['country_code']):
-                raise ValueError('Enter a valid personal reminder phone number.')
+            if data['my_phone'] and not reminder_phone_valid(data['my_phone'],data['country_code']):
+                raise ValueError('Enter a valid reminder phone number. Swedish mobile numbers have 10 digits including the leading zero.')
             if not data['country_code'].isdigit() or len(data['country_code'])>3:
                 raise ValueError('Default dialing code must have 1–3 digits.')
             for key in ('order_remind_days','arrival_remind_days','repeat_remind_days'):
@@ -1483,6 +1484,58 @@ class OrderNotesApp:
                 self._post_ui(done)
             threading.Thread(target=do_test,daemon=True).start()
 
+        def check_reminders():
+            try:
+                data=collect()
+            except (ValueError,GatewayError) as exc:
+                messagebox.showwarning('Reminder settings',str(exc),parent=win)
+                return
+            status.configure(text='Checking reminder schedule…',fg=COLORS['muted'])
+            def worker():
+                try:
+                    result=reminder_summary(self.db,data,data['password_plain'])
+                except Exception as exc:
+                    result='Reminder check failed: '+str(exc)
+                def done():
+                    if status.winfo_exists():
+                        status.configure(text=result,fg=COLORS['ink'])
+                self._post_ui(done)
+            threading.Thread(target=worker,daemon=True).start()
+
+        def test_sms():
+            try:
+                data=collect()
+                if not data['my_phone']:
+                    raise ValueError('Enter your reminder phone number first.')
+                gw=Gateway(data['gateway_url'],data['gateway_user'],data['password_plain'],data['country_code'])
+            except (ValueError,GatewayError) as exc:
+                messagebox.showwarning('Reminder settings',str(exc),parent=win)
+                return
+            if not messagebox.askyesno('Send test SMS','Send one test SMS to your reminder number now?',parent=win):
+                return
+            test_sms_button.configure(state='disabled')
+            status.configure(text='Sending test SMS…',fg=COLORS['muted'])
+            def worker():
+                try:
+                    gw.send(data['my_phone'],'Order Notes: Test av SMS-påminnelser.',int(data['default_sim']))
+                    result='Test SMS accepted by gateway. Check your phone.'
+                    color=COLORS['green']
+                except Exception as exc:
+                    result='Test SMS issue: '+str(exc)
+                    color=COLORS['red']
+                def done():
+                    if status.winfo_exists():
+                        status.configure(text=result,fg=color)
+                        test_sms_button.configure(state='normal')
+                self._post_ui(done)
+            threading.Thread(target=worker,daemon=True).start()
+
+        reminder_actions=tk.Frame(reminders_form,bg=COLORS['white'])
+        reminder_actions.pack(fill='x',padx=9,pady=(8,0))
+        button(reminder_actions,'Check reminders',check_reminders,small=True).pack(side='left',padx=(0,6))
+        test_sms_button=button(reminder_actions,'Send test SMS',test_sms,small=True)
+        test_sms_button.pack(side='left')
+
         def save():
             try:
                 data=collect()
@@ -1497,11 +1550,12 @@ class OrderNotesApp:
                 self.sim_var.set('SIM '+self.settings.get('default_sim','1'))
                 self.banner.set('Settings saved successfully')
                 win.destroy()
-                self._after(500,self._reminder_tick)
+                self._after(500,lambda:self._reminder_tick(reschedule=False))
             except (OSError,ValueError,GatewayError) as exc:
                 messagebox.showerror('Cannot save Settings',str(exc),parent=win)
 
         status=label(foot,'Test connection does not send SMS',size=9,fg=COLORS['muted'])
+        status.configure(wraplength=390,justify='left')
         status.pack(anchor='w',pady=(0,7))
         button(foot,'Test connection',test,small=True).pack(side='left')
         button(foot,'Save settings',save,primary=True,small=True).pack(side='right')
